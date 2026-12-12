@@ -1,0 +1,18 @@
+[package]
+name = "mtk-dtbo-toolkit"
+version = "1.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "MTK DTBO image toolchain: unpack / build / sign / verify Android DTBO images with appended MTK SEC cert chains"
+repository = "https://github.com/ELF-RC/mtk_logo_toolkit"
+readme = "README.md"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+sha2 = "0.10"
+anyhow = "1"
+hex = "0.4"
+
+[profile.release]
+lto = true
+strip = "symbols"
