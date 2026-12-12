@@ -228,6 +228,8 @@ pub fn assemble(meta: &DtboImage, blobs: &[Vec<u8>]) -> anyhow::Result<Vec<u8>> 
 }
 
 /// Create default entry metadata (id=0, rev=0, custom=0) for `count` entries.
+/// Kept for from-scratch builds without a template image.
+#[allow(dead_code)]
 pub fn default_meta(count: usize, page_size: u32) -> DtboImage {
     DtboImage {
         header_size: 32,

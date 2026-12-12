@@ -43,7 +43,10 @@ fn prog_name() -> String {
         .unwrap_or_else(|| "mtk-dtbo-toolkit".to_string())
 }
 
-/// MTK DTBO image toolchain: unpack / build / sign / verify.
+/// MTK DTBO image toolchain: unpack / pack / install / build / verify.
+///
+/// The command surface mirrors mtk-logo-toolkit (same subcommands and
+/// argument shapes) operating on DTBO images instead of logo images.
 #[derive(Parser)]
 #[command(
     version = version::VERSION,
@@ -68,29 +71,19 @@ enum Commands {
         #[arg(short = 'o', long)]
         out: Option<String>,
     },
-    /// Rebuild a DTBO image from .dtsi files (optionally sign in one step)
-    #[command(alias = "dtbo-build")]
-    Build {
-        /// Directory with NN_*.dtsi files and dtbo.meta
+    /// Rebuild a DTBO image from .dtsi files (unsigned)
+    Pack {
+        /// Directory of NN_*.dtsi files (and optional dtbo.meta)
         dir: String,
-        /// Output DTBO image file
-        out: String,
-        /// Original signed DTBO image (cert chain template, required with --sign)
-        #[arg(long)]
-        template: Option<String>,
-        /// Also inject the fake cert (ready-to-flash)
-        #[arg(long)]
-        sign: bool,
-        /// Use modern bypass (CVE-2025-20730)
-        #[arg(long)]
-        modern: bool,
-        /// Use legacy bypass (CVE-2023-20696, default)
-        #[arg(long)]
-        legacy: bool,
+        /// Original DTBO image as entry metadata template
+        template: String,
+        /// Output file (default <template>.packed)
+        #[arg(short = 'o', long)]
+        out: Option<String>,
     },
-    /// Inject fake cert into a DTBO image with an appended cert chain
-    #[command(alias = "dtbo-sign")]
-    Sign {
+    /// Inject fake cert into an image (default: legacy bypass_mode=1)
+    #[command(alias = "sign", alias = "dtbo-sign")]
+    Install {
         /// Input DTBO image file
         image: String,
         /// Output file (default <input>.signed)
@@ -99,6 +92,23 @@ enum Commands {
         /// Cert chain template (original signed image) if input has no chain
         #[arg(long)]
         template: Option<String>,
+        /// Use modern bypass (CVE-2025-20730): inject 0xA0 into root SEQUENCE
+        #[arg(long)]
+        modern: bool,
+        /// Use legacy bypass (CVE-2023-20696): BIT STRING wrapper (default)
+        #[arg(long)]
+        legacy: bool,
+    },
+    /// Pack + install in one step (ready-to-flash)
+    #[command(alias = "dtbo-build")]
+    Build {
+        /// Directory of NN_*.dtsi files (and optional dtbo.meta)
+        dir: String,
+        /// Original signed DTBO image (entry metadata + cert chain template)
+        template: String,
+        /// Output file (default <template>.signed)
+        #[arg(short = 'o', long)]
+        out: Option<String>,
         /// Use modern bypass (CVE-2025-20730)
         #[arg(long)]
         modern: bool,
@@ -106,7 +116,7 @@ enum Commands {
         #[arg(long)]
         legacy: bool,
     },
-    /// Verify injected fake cert on a DTBO image (auto-detect mode)
+    /// Verify fake cert is successfully installed and hashes match (auto-detect mode)
     #[command(alias = "dtbo-verify")]
     Verify {
         /// Input DTBO image file
@@ -250,6 +260,59 @@ fn collect_sources(dir: &Path) -> anyhow::Result<Vec<(u64, PathBuf)>> {
     Ok(items)
 }
 
+/// Resolve entry metadata for a rebuild: `dtbo.meta` (written by `unpack`)
+/// wins; otherwise entry metadata is taken from the template image.
+fn resolve_meta(
+    dir: &Path,
+    item_count: usize,
+    template: &str,
+) -> anyhow::Result<dtbo_format::DtboImage> {
+    if let Some(m) = read_meta(&dir.join("dtbo.meta"))? {
+        if m.entries.len() != item_count {
+            anyhow::bail!(
+                "dtbo.meta has {} entries but {} dtsi files found",
+                m.entries.len(),
+                item_count
+            );
+        }
+        return Ok(m);
+    }
+    crate::vprintln!("  no dtbo.meta; taking entry metadata from template");
+    let tdata = std::fs::read(template)?;
+    let timg = dtbo_format::parse(&tdata).map_err(|e| {
+        anyhow::anyhow!("template is not a valid DTBO image (and no dtbo.meta found): {}", e)
+    })?;
+    if timg.entries.len() != item_count {
+        anyhow::bail!(
+            "template has {} entries but {} dtsi files found (run unpack to produce dtbo.meta)",
+            timg.entries.len(),
+            item_count
+        );
+    }
+    Ok(timg)
+}
+
+/// Compile all `NN_*.dtsi` sources in `dir` and assemble an unsigned DTBO
+/// container, restoring entry metadata from `dtbo.meta` or `template`.
+/// Returns (assembled image, entry count).
+fn assemble_dir(dir: &Path, template: &str) -> anyhow::Result<(Vec<u8>, usize)> {
+    let items = collect_sources(dir)?;
+    let mut base = resolve_meta(dir, items.len(), template)?;
+
+    let mut blobs = Vec::with_capacity(items.len());
+    for (idx, path) in &items {
+        let text = std::fs::read_to_string(path)?;
+        let dtb = dts_codec::dts_to_dtb(&text)
+            .map_err(|e| anyhow::anyhow!("{:?}: {}", path, e))?;
+        crate::vprintln!("  compiled {}: {:?} ({} B DTB)", idx, path, dtb.len());
+        blobs.push(dtb);
+    }
+    base.blobs = blobs.clone();
+    let assembled = dtbo_format::assemble(&base, &blobs)?;
+    crate::vprintln!("  assembled: {} B, {} entries", assembled.len(), blobs.len());
+    Ok((assembled, items.len()))
+}
+
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     logctl::set_verbose(cli.verbose);
@@ -298,63 +361,27 @@ fn main() -> anyhow::Result<()> {
             println!("[OK] unpacked {} entry(s) -> {}", file_names.len(), out_dir.display());
             match dtbo_sign::read_layout(&data) {
                 Ok(layout) => println!(
-                    "[INFO] cert chain @0x{:x} ({} B) — sign: --template <stock image>",
+                    "[INFO] cert chain @0x{:x} ({} B) — install: --template <stock image>",
                     layout.chain_start,
                     data.len() - layout.chain_start
                 ),
                 Err(_) => crate::vprintln!("  no appended cert chain"),
             }
         }
-        Commands::Build { dir, out, template, sign, modern, legacy } => {
-            let dir_path = Path::new(&dir);
-            let items = collect_sources(dir_path)?;
-            let meta = read_meta(&dir_path.join("dtbo.meta"))?;
-            let mut base = match meta {
-                Some(m) => m,
-                None => {
-                    crate::vprintln!("  no dtbo.meta; using default entry metadata");
-                    dtbo_format::default_meta(items.len(), 2048)
-                }
-            };
-            if base.entries.len() != items.len() {
-                anyhow::bail!(
-                    "dtbo.meta has {} entries but {} dtsi files found",
-                    base.entries.len(),
-                    items.len()
-                );
-            }
-
-            let mut blobs = Vec::with_capacity(items.len());
-            for (idx, path) in &items {
-                let text = std::fs::read_to_string(path)?;
-                let dtb = dts_codec::dts_to_dtb(&text)
-                    .map_err(|e| anyhow::anyhow!("{:?}: {}", path, e))?;
-                crate::vprintln!("  compiled {}: {:?} ({} B DTB)", idx, path, dtb.len());
-                blobs.push(dtb);
-            }
-            base.blobs = blobs.clone();
-            let assembled = dtbo_format::assemble(&base, &blobs)?;
-            crate::vprintln!("  assembled: {} B, {} entries", assembled.len(), blobs.len());
-
-            let final_img = if sign {
-                let mode = resolve_mode(modern, legacy);
-                let tpl = match template {
-                    Some(t) => Some(std::fs::read(t)?),
-                    None => None,
-                };
-                dtbo_sign::inject(&assembled, tpl.as_deref(), mode)?
-            } else {
-                assembled
-            };
-            std::fs::write(&out, &final_img)?;
-            if sign {
-                println!("[OK] built & signed {} entry(s) -> {} ({} B)", items.len(), out, final_img.len());
-            } else {
-                println!("[OK] built {} entry(s) -> {} ({} B)", items.len(), out, final_img.len());
-                println!("next: {} sign {} --template <stock signed image>", prog_name(), out);
-            }
+        Commands::Pack { dir, template, out } => {
+            let (assembled, count) = assemble_dir(Path::new(&dir), &template)?;
+            let default_out = format!("{}.packed", template);
+            let out_path = out.as_deref().unwrap_or(&default_out);
+            std::fs::write(out_path, &assembled)?;
+            println!(
+                "[OK] packed {} entry(s) -> {} ({} B)",
+                count,
+                out_path,
+                assembled.len()
+            );
+            println!("Next: sign with  {} install {} --template {}", prog_name(), out_path, template);
         }
-        Commands::Sign { image, out, template, modern, legacy } => {
+        Commands::Install { image, out, template, modern, legacy } => {
             let mode = resolve_mode(modern, legacy);
             let data = std::fs::read(&image)?;
             let tpl = match template {
@@ -366,6 +393,21 @@ fn main() -> anyhow::Result<()> {
             let out_path = out.as_deref().unwrap_or(&default_out);
             std::fs::write(out_path, &signed)?;
             println!("[OK] fake CERT2 injected ({:?}) -> {} ({} B)", mode, out_path, signed.len());
+        }
+        Commands::Build { dir, template, out, modern, legacy } => {
+            let mode = resolve_mode(modern, legacy);
+            let (assembled, count) = assemble_dir(Path::new(&dir), &template)?;
+            let tdata = std::fs::read(&template)?;
+            let signed = dtbo_sign::inject(&assembled, Some(&tdata), mode)?;
+            let default_out = format!("{}.signed", template);
+            let out_path = out.as_deref().unwrap_or(&default_out);
+            std::fs::write(out_path, &signed)?;
+            println!(
+                "[OK] built & signed {} entry(s) -> {} ({} B)",
+                count,
+                out_path,
+                signed.len()
+            );
         }
         Commands::Verify { image } => {
             let data = std::fs::read(&image)?;

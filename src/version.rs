@@ -22,11 +22,11 @@
 //! `--version` (long) prints the full banner; `-V` prints the short version.
 
 /// Short version string (shown by `-V`).
-pub const VERSION: &str = "v1.0.0";
+pub const VERSION: &str = "v1.1.0";
 
 /// Full version banner shown by `--version` (long form).
 /// Note: clap automatically prepends the program name, so we omit it here.
-pub const FULL_VERSION: &str = "v1.0.0
+pub const FULL_VERSION: &str = "v1.1.0
 Authors: ELF-RC and mtk-dtbo-toolkit contributors
 License: GPL-3.0-or-later
 Based on: mtk-logo-toolkit by ELF-RC (https://github.com/ELF-RC/mtk_logo_toolkit)
