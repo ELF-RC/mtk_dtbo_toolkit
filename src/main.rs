@@ -23,6 +23,7 @@ mod dtbo_format;
 mod dts_codec;
 mod dtbo_sign;
 mod version;
+mod logctl;
 
 use std::path::{Path, PathBuf};
 use clap::{Parser, Subcommand};
@@ -49,6 +50,9 @@ fn prog_name() -> String {
     long_version = version::FULL_VERSION,
 )]
 struct Cli {
+    /// Verbose diagnostic output (hashes, offsets, per-entry detail)
+    #[arg(short, long, global = true)]
+    verbose: bool,
     #[command(subcommand)]
     cmd: Option<Commands>,
 }
@@ -248,6 +252,7 @@ fn collect_sources(dir: &Path) -> anyhow::Result<Vec<(u64, PathBuf)>> {
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    logctl::set_verbose(cli.verbose);
 
     let cmd = match cli.cmd {
         Some(c) => c,
@@ -278,8 +283,8 @@ fn main() -> anyhow::Result<()> {
                     .map_err(|e| anyhow::anyhow!("entry {}: {}", i, e))?;
                 let fname = format!("{:02}_entry.dtsi", i);
                 std::fs::write(out_dir.join(&fname), &dts)?;
-                println!(
-                    "entry {}: {} ({} bytes DTB -> {} bytes dtsi)",
+                crate::vprintln!(
+                    "  entry {}: {} ({} B DTB -> {} B dtsi)",
                     i,
                     fname,
                     blob.len(),
@@ -289,16 +294,16 @@ fn main() -> anyhow::Result<()> {
             }
             let meta_path = out_dir.join("dtbo.meta");
             write_meta(&meta_path, &img, &file_names)?;
-            println!("meta written: {}", meta_path.display());
+            crate::vprintln!("  meta: {}", meta_path.display());
+            println!("[OK] unpacked {} entry(s) -> {}", file_names.len(), out_dir.display());
             match dtbo_sign::read_layout(&data) {
                 Ok(layout) => println!(
-                    "[INFO] appended cert chain at 0x{:x} ({} bytes); use it as --template when signing",
+                    "[INFO] cert chain @0x{:x} ({} B) — sign: --template <stock image>",
                     layout.chain_start,
                     data.len() - layout.chain_start
                 ),
-                Err(_) => println!("[INFO] no appended cert chain in this image"),
+                Err(_) => crate::vprintln!("  no appended cert chain"),
             }
-            println!("[OK] unpacked {} entry(s) to {}", file_names.len(), out_dir.display());
         }
         Commands::Build { dir, out, template, sign, modern, legacy } => {
             let dir_path = Path::new(&dir);
@@ -307,7 +312,7 @@ fn main() -> anyhow::Result<()> {
             let mut base = match meta {
                 Some(m) => m,
                 None => {
-                    println!("[INFO] no dtbo.meta found; using default entry metadata");
+                    crate::vprintln!("  no dtbo.meta; using default entry metadata");
                     dtbo_format::default_meta(items.len(), 2048)
                 }
             };
@@ -324,12 +329,12 @@ fn main() -> anyhow::Result<()> {
                 let text = std::fs::read_to_string(path)?;
                 let dtb = dts_codec::dts_to_dtb(&text)
                     .map_err(|e| anyhow::anyhow!("{:?}: {}", path, e))?;
-                println!("compiled entry {}: {:?} ({} bytes DTB)", idx, path, dtb.len());
+                crate::vprintln!("  compiled {}: {:?} ({} B DTB)", idx, path, dtb.len());
                 blobs.push(dtb);
             }
             base.blobs = blobs.clone();
             let assembled = dtbo_format::assemble(&base, &blobs)?;
-            println!("assembled DTBO: {} bytes ({} entries)", assembled.len(), blobs.len());
+            crate::vprintln!("  assembled: {} B, {} entries", assembled.len(), blobs.len());
 
             let final_img = if sign {
                 let mode = resolve_mode(modern, legacy);
@@ -337,15 +342,16 @@ fn main() -> anyhow::Result<()> {
                     Some(t) => Some(std::fs::read(t)?),
                     None => None,
                 };
-                println!();
                 dtbo_sign::inject(&assembled, tpl.as_deref(), mode)?
             } else {
                 assembled
             };
             std::fs::write(&out, &final_img)?;
-            println!("[OK] written: {} ({} bytes)", out, final_img.len());
-            if !sign {
-                println!("Next: sign with  {} sign {} --template <original signed image>", prog_name(), out);
+            if sign {
+                println!("[OK] built & signed {} entry(s) -> {} ({} B)", items.len(), out, final_img.len());
+            } else {
+                println!("[OK] built {} entry(s) -> {} ({} B)", items.len(), out, final_img.len());
+                println!("next: {} sign {} --template <stock signed image>", prog_name(), out);
             }
         }
         Commands::Sign { image, out, template, modern, legacy } => {
@@ -359,7 +365,7 @@ fn main() -> anyhow::Result<()> {
             let default_out = format!("{}.signed", image);
             let out_path = out.as_deref().unwrap_or(&default_out);
             std::fs::write(out_path, &signed)?;
-            println!("[OK] written: {} ({} bytes)", out_path, signed.len());
+            println!("[OK] fake CERT2 injected ({:?}) -> {} ({} B)", mode, out_path, signed.len());
         }
         Commands::Verify { image } => {
             let data = std::fs::read(&image)?;

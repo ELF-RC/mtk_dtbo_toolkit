@@ -138,8 +138,8 @@ pub fn inject(
 ) -> anyhow::Result<Vec<u8>> {
     let (total_size, header_size) = dtbo_format::read_header(image)
         .map_err(|e| anyhow::anyhow!("input is not a valid DTBO image: {}", e))?;
-    println!(
-        "DTBO: total_size=0x{:x}  header_size={}  mode: {:?}",
+    crate::vprintln!(
+        "  DTBO: total_size=0x{:x}  header_size={}  mode: {:?}",
         total_size, header_size, mode
     );
 
@@ -166,7 +166,7 @@ pub fn inject(
         img.extend_from_slice(chain);
         chain_start = Some(cs);
         println!(
-            "cert chain copied from template: {} bytes at 0x{:x}",
+            "[INFO] cert chain copied from template ({} B @0x{:x})",
             chain.len(),
             cs
         );
@@ -180,8 +180,8 @@ pub fn inject(
 
     let parts = parse_chain(&img, chain_start)?;
     let cert2 = find_cert2(&parts)?;
-    println!(
-        "CERT2: hdr_off=0x{:08x}  blob_off=0x{:08x}  dsize={}",
+    crate::vprintln!(
+        "  CERT2: hdr_off=0x{:08x}  blob_off=0x{:08x}  dsize={}",
         cert2.header_offset, cert2.data_offset, cert2.header.data_size
     );
 
@@ -189,16 +189,13 @@ pub fn inject(
     let original = asn1_der::strip_injection(der_blob);
     let original: &[u8] = original.as_ref();
     if original.len() != der_blob.len() {
-        println!(
-            "[INFO] existing injection detected and stripped ({} bytes); will re-inject",
-            der_blob.len() - original.len()
-        );
+        println!("[INFO] previous injection stripped; re-signing");
     }
 
     let (original_cert2_der, original_relative_offset) =
         asn1_der::find_original_cert2_sequence(original)?;
-    println!(
-        "Original CERT2 DER at rel=0x{:x}, size={}",
+    crate::vprintln!(
+        "  Original CERT2 DER at rel=0x{:x}, size={}",
         original_relative_offset, original_cert2_der.len()
     );
 
@@ -225,22 +222,22 @@ pub fn inject(
     let new_header_digest = cert_inject::compute_hash_digest(&header_bytes, algorithm);
     let new_image_digest = cert_inject::compute_hash_digest(&content_bytes, algorithm);
 
-    println!("Algorithm: {}", algorithm);
-    println!("  hash ranges: header=[0x0..0x{:x}]  content=[0x{:x}..0x{:x}]",
+    crate::vprintln!("  Algorithm: {}", algorithm);
+    crate::vprintln!("  hash ranges: header=[0x0..0x{:x}]  content=[0x{:x}..0x{:x}]",
         layout.header_size, layout.header_size, layout.chain_start);
-    println!("  old header hash: {}", hex::encode(old_header_digest));
-    println!("  new header hash: {}", hex::encode(&new_header_digest));
-    println!("  old image  hash: {}", hex::encode(old_image_digest));
-    println!("  new image  hash: {}", hex::encode(&new_image_digest));
+    crate::vprintln!("  old header hash: {}", hex::encode(old_header_digest));
+    crate::vprintln!("  new header hash: {}", hex::encode(&new_header_digest));
+    crate::vprintln!("  old image  hash: {}", hex::encode(old_image_digest));
+    crate::vprintln!("  new image  hash: {}", hex::encode(&new_image_digest));
 
     let override_block =
         cert_inject::build_hash_override_block(&new_header_digest, &new_image_digest);
-    println!("Override block 0xA0: {} bytes", override_block.len());
+    crate::vprintln!("  Override block 0xA0: {} bytes", override_block.len());
 
     let new_blob = match mode {
         BypassMode::Legacy => {
             let wrapper_block = asn1_der::build_bit_string_tlv(original_cert2_der);
-            println!("Legacy BIT STRING wrapper: {} bytes", wrapper_block.len());
+            crate::vprintln!("  Legacy BIT STRING wrapper: {} bytes", wrapper_block.len());
             let mut blob = Vec::new();
             blob.extend_from_slice(&wrapper_block);
             blob.extend_from_slice(&override_block);
@@ -263,8 +260,8 @@ pub fn inject(
         &new_blob,
     );
     let new_padded = part_header::round_up(new_blob.len(), cert2.header.align_size as usize);
-    println!(
-        "New CERT2 dsize={}  padded={}  align={}",
+    crate::vprintln!(
+        "  New CERT2 dsize={}  padded={}  align={}",
         new_blob.len(),
         new_padded,
         cert2.header.align_size
@@ -274,12 +271,12 @@ pub fn inject(
 
 /// Verify an injected fake cert on a DTBO image. Auto-detects legacy/modern.
 pub fn verify(image: &[u8], image_name: &str) -> anyhow::Result<()> {
-    println!("Image: {}  Size: {} bytes", image_name, image.len());
+    crate::vprintln!("  Image: {}  Size: {} bytes", image_name, image.len());
     let layout = read_layout(image).map_err(|e| {
         anyhow::anyhow!("[ERROR] {}", e)
     })?;
-    println!(
-        "DTBO: total_size=0x{:x}  header_size={}  chain_start=0x{:x}",
+    crate::vprintln!(
+        "  DTBO: total_size=0x{:x}  header_size={}  chain_start=0x{:x}",
         layout.total_size, layout.header_size, layout.chain_start
     );
 
@@ -312,13 +309,13 @@ pub fn verify(image: &[u8], image_name: &str) -> anyhow::Result<()> {
             );
         }
         let s = second_tlv.unwrap();
-        println!("CERT2 hdr_off=0x{:08x}  legacy layout detected", cert2.header_offset);
-        println!("  BIT STRING wrapper: {} bytes", first_tlv.4);
-        println!("  0xA0 override block: {} bytes", s.4);
+        crate::vprintln!("  CERT2 hdr_off=0x{:08x}  legacy layout detected", cert2.header_offset);
+        crate::vprintln!("  BIT STRING wrapper: {} bytes", first_tlv.4);
+        crate::vprintln!("  0xA0 override block: {} bytes", s.4);
         ("legacy", after_wrapper[s.3..s.4].to_vec())
     } else if is_top_level_override {
-        println!("CERT2 hdr_off=0x{:08x}  modern layout detected", cert2.header_offset);
-        println!("  0xA0 override block: {} bytes", first_tlv.4);
+        crate::vprintln!("  CERT2 hdr_off=0x{:08x}  modern layout detected", cert2.header_offset);
+        crate::vprintln!("  0xA0 override block: {} bytes", first_tlv.4);
         ("modern", der_blob[first_tlv.3..first_tlv.4].to_vec())
     } else {
         anyhow::bail!(
@@ -353,32 +350,30 @@ pub fn verify(image: &[u8], image_name: &str) -> anyhow::Result<()> {
     let current_header_digest = cert_inject::compute_hash_digest(&header_bytes, algorithm);
     let current_image_digest = cert_inject::compute_hash_digest(&content_bytes, algorithm);
 
-    println!("Algorithm: {}", algorithm);
-    println!("  hash ranges: header=[0x0..0x{:x}]  content=[0x{:x}..0x{:x}]",
+    crate::vprintln!("  Algorithm: {}", algorithm);
+    crate::vprintln!("  hash ranges: header=[0x0..0x{:x}]  content=[0x{:x}..0x{:x}]",
         layout.header_size, layout.header_size, layout.chain_start);
-    println!("  injected header hash: {}", hex::encode(injected_header_digest));
-    println!("  current  header hash: {}", hex::encode(&current_header_digest));
-    println!("  injected image  hash: {}", hex::encode(injected_image_digest));
-    println!("  current  image  hash: {}", hex::encode(&current_image_digest));
+    crate::vprintln!("  injected header hash: {}", hex::encode(injected_header_digest));
+    crate::vprintln!("  current  header hash: {}", hex::encode(&current_header_digest));
+    crate::vprintln!("  injected image  hash: {}", hex::encode(injected_image_digest));
+    crate::vprintln!("  current  image  hash: {}", hex::encode(&current_image_digest));
 
     let header_match = injected_header_digest == current_header_digest.as_slice();
     let image_match = injected_image_digest == current_image_digest.as_slice();
     if header_match && image_match {
         println!(
-            "[OK] fake cert installed ({}) and hashes match current image content (valid)",
-            mode_label
+            "[OK] fake cert valid ({}, {}) — header & image hashes match",
+            mode_label, algorithm
         );
         Ok(())
     } else {
-        if !header_match {
-            println!("  - header hash mismatch");
-        }
-        if !image_match {
-            println!("  - image hash mismatch");
-        }
+        let (h, i) = (
+            if header_match { "ok" } else { "MISMATCH" },
+            if image_match { "ok" } else { "MISMATCH" },
+        );
         anyhow::bail!(
-            "[WARN] fake cert installed ({}) but hashes do not match current image content (content changed, re-sign needed)",
-            mode_label
+            "[FAIL] fake cert present ({}, {}) but hashes differ: header={} image={} — content changed, re-sign",
+            mode_label, algorithm, h, i
         );
     }
 }
