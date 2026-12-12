@@ -74,17 +74,31 @@ pub fn read_header(image: &[u8]) -> anyhow::Result<(usize, usize)> {
     }
     let total_size = be32(image, 4) as usize;
     let header_size = be32(image, 8) as usize;
-    let header_size = if header_size == 0 { 32 } else { header_size };
     if total_size < 32 || total_size > image.len() {
         bail!("bad DTBO total_size {} (file is {} bytes)", total_size, image.len());
+    }
+    // A dt_table_header smaller than its own 32-byte fixed core violates the
+    // format spec and makes the signed hash coverage ambiguous (the device may
+    // hash [0..header_size] differently) - refuse instead of guessing.
+    if header_size < 32 {
+        bail!(
+            "bad DTBO header_size {} (spec requires >= 32; hash coverage would be ambiguous)",
+            header_size
+        );
+    }
+    if header_size > total_size {
+        bail!(
+            "bad DTBO header_size {} (exceeds total_size {})",
+            header_size,
+            total_size
+        );
     }
     Ok((total_size, header_size))
 }
 
 /// Parse a DTBO container. Bytes after `total_size` (cert chain) are ignored.
 pub fn parse(image: &[u8]) -> anyhow::Result<DtboImage> {
-    let (total_size, _) = read_header(image)?;
-    let header_size = be32(image, 8);
+    let (total_size, header_size) = read_header(image)?;
     let entry_size = be32(image, 12);
     let entry_count = be32(image, 16) as usize;
     let entries_offset = be32(image, 20) as usize;
@@ -125,7 +139,8 @@ pub fn parse(image: &[u8]) -> anyhow::Result<DtboImage> {
     }
 
     Ok(DtboImage {
-        header_size,
+        // bounded by total_size (a u32), so this cast is lossless
+        header_size: header_size as u32,
         entry_size,
         page_size,
         version,
@@ -154,6 +169,15 @@ pub fn assemble(meta: &DtboImage, blobs: &[Vec<u8>]) -> anyhow::Result<Vec<u8>> 
 
     let entry_size = meta.entry_size.max(32) as usize;
     let header_size = meta.header_size.max(32) as usize;
+    // Sanity-cap metadata from dtbo.meta so a corrupt/hostile meta cannot
+    // drive multi-gigabyte allocations (header/entry regions are tiny in
+    // practice: 32..64 bytes).
+    if header_size > 64 * 1024 {
+        bail!("implausible header_size {} in meta", header_size);
+    }
+    if entry_size > 64 * 1024 {
+        bail!("implausible entry_size {} in meta", entry_size);
+    }
     let entries_offset = header_size;
     let mut data_off = entries_offset + entry_size * blobs.len();
     data_off = (data_off + 3) & !3;
